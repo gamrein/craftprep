@@ -1,24 +1,66 @@
-//! CraftPrep headless CLI: inspect, optimize, convert, and batch-prepare 3D meshes
-//! for FoldCraft (`.obj`+`.mtl`+PNG with real quads & `o` components) and PopCraft (`.glb` Y-up PNG).
+//! CraftPrep headless CLI: inspect, optimize, convert, batch, watch, and doctor.
+//!
+//! Exports FoldCraft-ready `.obj`+`.mtl`+PNG (preserving real quads & `o` components)
+//! and PopCraft-ready `.glb` (Y-up, Front `+Z`, embedded RGBA8 PNG albedo).
+//! Supports `.blend`/`.fbx`/`.dae`/`.abc`/`.usd*` transparently when Blender is installed.
 
+mod watch;
+
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
-use craftprep_core::{DiagnosticsReport, IssueSeverity, OptimizationReport, PrepConfig, PrepPreset, TargetApp};
-use craftprep_io::{gltf::export_glb, load_scene, obj::{export_obj_mtl_png, export_zip_obj_mtl_png}};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use craftprep_core::{
+    DiagnosticsReport, IssueSeverity, OptimizationReport, PrepConfig, PrepPreset, TargetApp,
+};
+use craftprep_io::blender::{
+    BLENDER_EXTENSIONS, BlenderBridgeConfig, blender_version, find_blender, is_blender_format,
+    load_scene_with_bridge,
+};
+use craftprep_io::{
+    gltf::export_glb,
+    obj::{export_obj_mtl_png, export_zip_obj_mtl_png},
+};
 use craftprep_ops::{diagnose, optimize};
+use watch::{WatchConfig, WatchRule, load_watch_config, run_once, run_watch_loop};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "craftprep",
     version,
-    about = "Mesh preparation, repair, quad-recovery, and texture optimization for FoldCraft & PopCraft"
+    about = "Mesh preparation, repair, quad-recovery, watch-folder & Blender bridge for FoldCraft & PopCraft"
 )]
 struct Cli {
+    #[command(flatten)]
+    blender: BlenderArgs,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Debug, Clone, Args)]
+struct BlenderArgs {
+    /// Optional path to the Blender executable (overrides CRAFTPREP_BLENDER and PATH)
+    #[arg(long, global = true)]
+    blender_bin: Option<PathBuf>,
+    /// When importing via Blender, bake procedural materials to PNG albedo textures (Cycles CPU)
+    #[arg(long, global = true)]
+    bake_procedural: bool,
+    /// When importing via Blender, blend subtle ambient occlusion into baked albedo textures
+    #[arg(long, global = true)]
+    bake_ao: bool,
+}
+
+impl BlenderArgs {
+    fn to_config(&self) -> BlenderBridgeConfig {
+        BlenderBridgeConfig {
+            executable: self.blender_bin.clone(),
+            bake_procedural: self.bake_procedural,
+            bake_ao: self.bake_ao,
+            ..BlenderBridgeConfig::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -59,7 +101,7 @@ impl From<CliTarget> for TargetApp {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Inspect a 3D mesh (.obj, .glb, .gltf, .stl, .zip) and print its paper-readiness report
+    /// Inspect a 3D mesh (.obj, .glb, .gltf, .stl, .zip, or .blend/.fbx with Blender)
     Inspect {
         input: PathBuf,
         #[arg(long, value_enum, default_value_t = CliTarget::Foldcraft)]
@@ -107,7 +149,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Convert a 3D model cleanly between formats (e.g. JPEG-GLB -> PNG OBJ+MTL, ZIP -> GLB)
+    /// Convert a 3D model cleanly between formats (e.g. JPEG-GLB -> PNG OBJ+MTL, BLEND -> GLB)
     Convert {
         input: PathBuf,
         #[arg(short, long)]
@@ -127,10 +169,40 @@ enum Command {
         #[arg(long)]
         report_dir: Option<PathBuf>,
     },
+    /// Watch one or more folders for incoming 3D downloads (AI generators, exports) and auto-optimize
+    Watch {
+        /// Optional TOML config file defining one or more [[rules]]
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Single-rule inbox directory (used when --config is omitted)
+        #[arg(long)]
+        inbox: Option<PathBuf>,
+        /// Single-rule output directory (used when --config is omitted)
+        #[arg(short, long)]
+        output_dir: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliPreset::AiCleanup)]
+        preset: CliPreset,
+        #[arg(long)]
+        height_mm: Option<f64>,
+        #[arg(long)]
+        vivid: bool,
+        #[arg(long)]
+        no_report: bool,
+        /// File stability wait time in milliseconds before processing
+        #[arg(long, default_value_t = 1200)]
+        debounce_ms: u64,
+        /// Process all currently waiting files once and exit
+        #[arg(long)]
+        once: bool,
+    },
+    /// Check available external integrations (Blender bridge, foldcraft-cli, popcraft-cli)
+    Doctor,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let bridge = cli.blender.to_config();
+
     match cli.command {
         Command::Inspect {
             input,
@@ -139,7 +211,7 @@ fn main() -> Result<()> {
             width_mm,
             json,
         } => {
-            let scene = load_scene(&input)
+            let scene = load_scene_with_bridge(&input, &bridge)
                 .with_context(|| format!("failed to load {}", input.display()))?;
             let cfg = PrepConfig {
                 target: target.into(),
@@ -213,7 +285,7 @@ fn main() -> Result<()> {
                 cfg.cardstock_contrast = 1.0;
             }
 
-            let mut scene = load_scene(&input)
+            let mut scene = load_scene_with_bridge(&input, &bridge)
                 .with_context(|| format!("failed to load {}", input.display()))?;
             let opt_report = optimize(&mut scene, &cfg);
             export_by_extension(&scene, &output)?;
@@ -234,7 +306,7 @@ fn main() -> Result<()> {
             }
         }
         Command::Convert { input, output } => {
-            let scene = load_scene(&input)
+            let scene = load_scene_with_bridge(&input, &bridge)
                 .with_context(|| format!("failed to load {}", input.display()))?;
             export_by_extension(&scene, &output)?;
             println!(
@@ -272,7 +344,9 @@ fn main() -> Result<()> {
                     .extension()
                     .and_then(|s| s.to_str())
                     .map_or_default(str::to_ascii_lowercase);
-                if !matches!(ext.as_str(), "obj" | "glb" | "gltf" | "stl" | "zip") {
+                if !matches!(ext.as_str(), "obj" | "glb" | "gltf" | "stl" | "zip")
+                    && !is_blender_format(&path)
+                {
                     continue;
                 }
                 let stem = path
@@ -287,7 +361,7 @@ fn main() -> Result<()> {
                     cfg.cardstock_contrast = 1.06;
                 }
 
-                let mut scene = load_scene(&path)
+                let mut scene = load_scene_with_bridge(&path, &bridge)
                     .with_context(|| format!("failed to load {}", path.display()))?;
                 let opt_report = optimize(&mut scene, &cfg);
 
@@ -318,8 +392,104 @@ fn main() -> Result<()> {
             }
             println!("Batch completed: {processed} model(s) processed.");
         }
+        Command::Watch {
+            config,
+            inbox,
+            output_dir,
+            preset,
+            height_mm,
+            vivid,
+            no_report,
+            debounce_ms,
+            once,
+        } => {
+            let watch_cfg = if let Some(cfg_path) = config {
+                load_watch_config(&cfg_path)?
+            } else {
+                let Some(inbox_path) = inbox else {
+                    bail!("either --config <watch.toml> or --inbox <dir> --output-dir <dir> is required");
+                };
+                let Some(out_path) = output_dir else {
+                    bail!("--output-dir <dir> is required when using --inbox");
+                };
+                WatchConfig {
+                    debounce_ms,
+                    rules: vec![WatchRule {
+                        name: None,
+                        inbox: inbox_path,
+                        output: out_path,
+                        preset: preset.into(),
+                        height_mm,
+                        vivid,
+                        write_report: !no_report,
+                        processed_dir: None,
+                        failed_dir: None,
+                    }],
+                }
+            };
+
+            if once {
+                let summary = run_once(&watch_cfg, &bridge)?;
+                println!(
+                    "Watch pass completed: {} processed, {} failed.",
+                    summary.processed, summary.failed
+                );
+            } else {
+                run_watch_loop(&watch_cfg, &bridge)?;
+            }
+        }
+        Command::Doctor => {
+            run_doctor(bridge.executable.as_deref());
+        }
     }
     Ok(())
+}
+
+fn run_doctor(explicit_blender: Option<&Path>) {
+    println!("=== CraftPrep Doctor ===");
+    println!("Native formats:  .obj (+ .mtl), .glb, .gltf, .stl (ASCII/Bin), .zip");
+    println!("Image codecs:    PNG, JPEG, WebP, BMP, TGA, TIFF -> RGBA8 PNG");
+    println!(
+        "Bridge formats:  {}",
+        BLENDER_EXTENSIONS
+            .iter()
+            .map(|e| format!(".{e}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    match find_blender(explicit_blender) {
+        Some(path) => {
+            let ver = blender_version(&path).unwrap_or_else(|| "version unknown".to_string());
+            println!("Blender bridge:  [OK] {} ({ver})", path.display());
+        }
+        None => {
+            println!("Blender bridge:  [MISSING] optional — install Blender or set CRAFTPREP_BLENDER");
+        }
+    }
+    for tool in ["foldcraft-cli", "popcraft-cli"] {
+        match find_on_path(tool) {
+            Some(path) => println!("{tool:<16} [OK] {}", path.display()),
+            None => println!("{tool:<16} [OPTIONAL] not found on PATH"),
+        }
+    }
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let exe_names: Vec<String> = if cfg!(windows) {
+        vec![format!("{name}.exe"), name.to_string()]
+    } else {
+        vec![name.to_string()]
+    };
+    let paths = env::var_os("PATH")?;
+    for dir in env::split_paths(&paths) {
+        for exe in &exe_names {
+            let candidate = dir.join(exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn export_by_extension(scene: &craftprep_core::RawScene, output: &Path) -> Result<()> {

@@ -17,3 +17,4 @@ jobs:
           components: clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - run: python3 -m py_compile tools/blender/bridge_export.py tools/blender/craftprep_addon/__init__.py

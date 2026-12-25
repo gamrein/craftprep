@@ -15,7 +15,10 @@ clap.workspace = true
 craftprep-core.workspace = true
 craftprep-io.workspace = true
 craftprep-ops.workspace = true
+notify.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true

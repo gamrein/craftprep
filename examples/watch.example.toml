@@ -1,0 +1,24 @@
+# CraftPrep Watch-Folder Configuration
+# Usage: craftprep watch --config examples/watch.example.toml
+
+debounce_ms = 1200
+
+# Incoming AI-generated models (.zip / .glb / .obj) cleaned up for PopCraft
+[[rules]]
+name = "KI -> PopCraft"
+inbox = "~/3D-Inbox/popcraft"
+output = "~/3D-Output/popcraft"
+preset = "ai-cleanup"
+height_mm = 110.0
+vivid = true
+write_report = true
+
+# Architectural models (incl. .blend / .fbx when Blender is installed) prepared for FoldCraft
+[[rules]]
+name = "Architektur -> FoldCraft"
+inbox = "~/3D-Inbox/foldcraft"
+output = "~/3D-Output/foldcraft"
+preset = "foldcraft-arch"
+height_mm = 140.0
+vivid = false
+write_report = true

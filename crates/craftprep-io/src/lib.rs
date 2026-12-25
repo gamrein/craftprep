@@ -7,6 +7,7 @@
 //! - PopCraft-ready binary `.glb` (Y-up, Front `+Z`, embedded `image/png` albedo textures)
 //! - Optional `.zip` bundle wrapping `.obj` + `.mtl` + `textures/*.png`
 
+pub mod blender;
 pub mod gltf;
 pub mod obj;
 pub mod stl;
