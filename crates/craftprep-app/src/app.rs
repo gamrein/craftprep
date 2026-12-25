@@ -399,12 +399,30 @@ impl CraftPrepApp {
                             .text("Planar-Iterationen"),
                     )
                     .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.config.decimate_ratio, 0.1..=1.0)
+                            .text("QEM-Reduktion (1.0=aus)"),
+                    )
+                    .changed();
             });
 
             ui.collapsing("Texturen & Karton-Druck", |ui| {
                 changed |= ui
                     .checkbox(&mut self.config.strip_data_maps, "Normal-/PBR-Maps filtern")
                     .changed();
+                changed |= ui
+                    .checkbox(&mut self.config.pack_atlas, "Textur-Atlas packen (nicht-kachelnd)")
+                    .changed();
+                if self.config.pack_atlas {
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.atlas_max_px, 256..=4096)
+                                .text("Atlas-Max")
+                                .suffix(" px"),
+                        )
+                        .changed();
+                }
                 changed |= ui
                     .add(
                         egui::Slider::new(&mut self.config.max_texture_px, 0..=4096)
@@ -561,6 +579,9 @@ impl CraftPrepApp {
                             }
                             ui.colored_label(Color32::from_rgb(r, g, b), "●");
                             ui.label(&comp.name);
+                            if comp.role == craftprep_core::ComponentRole::GroundSkirt {
+                                ui.weak("(Boden entfernt)");
+                            }
                         });
                     }
                 },

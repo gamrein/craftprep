@@ -1,5 +1,7 @@
 //! Diagnostics and non-destructive mesh/texture optimization pipeline for CraftPrep.
 
+pub mod atlas;
+pub mod decimate;
 pub mod diagnose;
 pub mod mesh_ops;
 pub mod texture_ops;
@@ -106,7 +108,19 @@ pub fn optimize(scene: &mut RawScene, cfg: &PrepConfig) -> OptimizationReport {
         }
     }
 
-    // 8. Quad recovery (preserves UV seams, material boundaries, component boundaries, and convexity).
+    // 8. Optional QEM edge-collapse decimation (protects boundaries, UV seams, materials, components).
+    let needs_decimate = (0.01..0.999).contains(&cfg.decimate_ratio)
+        || cfg.target_max_faces.is_some_and(|cap| scene.faces.len() > cap);
+    if needs_decimate {
+        let collapsed = decimate::decimate_qem(scene, cfg.decimate_ratio, cfg.target_max_faces);
+        if collapsed > 0 {
+            steps_applied.push(format!(
+                "Decimated mesh by {collapsed} face(s) via seam-preserving QEM collapse"
+            ));
+        }
+    }
+
+    // 9. Quad recovery (preserves UV seams, material boundaries, component boundaries, and convexity).
     if cfg.recover_quads_deg > 0.0 {
         let merged_quads = mesh_ops::recover_quads(scene, cfg.recover_quads_deg);
         if merged_quads > 0 {
@@ -117,7 +131,7 @@ pub fn optimize(scene: &mut RawScene, cfg: &PrepConfig) -> OptimizationReport {
         }
     }
 
-    // 9. Iterative plane projection to flatten twisted quads toward 0 deg.
+    // 10. Iterative plane projection to flatten twisted quads toward 0 deg.
     if cfg.make_planar_iters > 0 {
         let flattened = mesh_ops::make_quads_planar(scene, cfg.make_planar_iters);
         if flattened > 0 {
@@ -128,13 +142,13 @@ pub fn optimize(scene: &mut RawScene, cfg: &PrepConfig) -> OptimizationReport {
         }
     }
 
-    // 10. Prune unreferenced vertices for clean output files.
+    // 11. Prune unreferenced vertices for clean output files.
     let pruned = mesh_ops::remove_unused_vertices(scene);
     if pruned > 0 {
         steps_applied.push(format!("Pruned {pruned} unused vertex/vertices"));
     }
 
-    // 11. Texture resizing & matte cardstock tone-mapping.
+    // 12. Texture resizing & matte cardstock tone-mapping.
     let (resized, toned) = texture_ops::optimize_textures(scene, cfg);
     if resized > 0 {
         steps_applied.push(format!("Resized {resized} texture(s) to fit max size / DPI cap"));
@@ -143,6 +157,25 @@ pub fn optimize(scene: &mut RawScene, cfg: &PrepConfig) -> OptimizationReport {
         steps_applied.push(format!(
             "Applied cardstock print tone-mapping to {toned} texture(s)"
         ));
+    }
+
+    // 13. Optional UV-safe shelf-packing texture atlas (skips tiled UVs automatically).
+    if cfg.pack_atlas {
+        let summary = atlas::pack_texture_atlas(scene, cfg.atlas_max_px, cfg.atlas_padding_px);
+        if summary.packed_textures >= 2 {
+            steps_applied.push(format!(
+                "Packed {} albedo texture(s) into {}x{} atlas ({} tiled skipped)",
+                summary.packed_textures,
+                summary.atlas_width,
+                summary.atlas_height,
+                summary.skipped_tiled
+            ));
+        } else if summary.skipped_tiled > 0 {
+            warnings.push(format!(
+                "Atlas packing skipped: {} texture(s) use repeating/tiled UVs outside [0, 1]",
+                summary.skipped_tiled
+            ));
+        }
     }
 
     let after = diagnose(scene, cfg);

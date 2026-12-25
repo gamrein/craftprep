@@ -184,15 +184,17 @@ pub enum HeatmapMode {
     QuadTwist,
     NonManifold,
     GroundSkirt,
+    DepthLayers,
 }
 
 impl HeatmapMode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::None,
         Self::Components,
         Self::QuadTwist,
         Self::NonManifold,
         Self::GroundSkirt,
+        Self::DepthLayers,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -202,6 +204,7 @@ impl HeatmapMode {
             Self::QuadTwist => "Quad-Twist",
             Self::NonManifold => "Non-Manifold",
             Self::GroundSkirt => "Bodenplatte",
+            Self::DepthLayers => "Pop-Up-Ebenen (Z)",
         }
     }
 }
@@ -300,6 +303,8 @@ pub fn build_draw_list(
     let bbox = scene.bbox();
     let min_y = bbox.map_or(0.0, |b| b.min.y);
     let height_y = bbox.map_or(1.0, |b| b.size().y.max(1e-6));
+    let min_z = bbox.map_or(0.0, |b| b.min.z);
+    let depth_z = bbox.map_or(1.0, |b| b.size().z.max(1e-6));
 
     let light_dir = Vec3::new(0.42, 0.78, 0.46)
         .normalized()
@@ -324,8 +329,14 @@ pub fn build_draw_list(
             0.42 + 0.58 * ndl
         };
 
-        let (base_rgb, use_tex) =
-            resolve_face_color(scene, fi, &positions, min_y, height_y, &edge_counts, opts);
+        let (base_rgb, use_tex) = resolve_face_color(
+            scene,
+            fi,
+            &positions,
+            (min_y, height_y, min_z, depth_z),
+            &edge_counts,
+            opts,
+        );
 
         let r = (f64::from(base_rgb[0]) * shade).clamp(0.0, 255.0) as u8;
         let g = (f64::from(base_rgb[1]) * shade).clamp(0.0, 255.0) as u8;
@@ -412,16 +423,28 @@ fn resolve_face_color(
     scene: &RawScene,
     face_idx: usize,
     positions: &[Vec3],
-    min_y: f64,
-    height_y: f64,
+    bounds_yz: (f64, f64, f64, f64),
     edge_counts: &HashMap<(usize, usize), usize>,
     opts: &RenderOptions,
 ) -> ([u8; 4], bool) {
+    let (min_y, height_y, min_z, depth_z) = bounds_yz;
     let face = &scene.faces[face_idx];
     match opts.heatmap {
         HeatmapMode::Components => {
             let cid = face.component.unwrap_or(0);
             (component_palette(cid), false)
+        }
+        HeatmapMode::DepthLayers => {
+            const BAND_COLORS: [[u8; 4]; 4] = [
+                [80, 125, 225, 255],  // back slice (cool blue)
+                [90, 195, 175, 255],  // mid-back (teal)
+                [245, 200, 90, 255],  // mid-front (amber)
+                [235, 105, 95, 255],  // front slice (coral)
+            ];
+            let avg_z = positions.iter().map(|p| p.z).sum::<f64>() / positions.len().max(1) as f64;
+            let norm_z = ((avg_z - min_z) / depth_z).clamp(0.0, 0.9999);
+            let band = (norm_z * 4.0) as usize; // 4 PopCraft depth slices back -> front
+            (BAND_COLORS[band.min(3)], false)
         }
         HeatmapMode::QuadTwist => {
             if face.is_quad() {
@@ -549,5 +572,41 @@ mod tests {
         assert_eq!(draw.tris.len(), 2);
         // Only the 4 outer edges of the quad are emitted (no diagonal!).
         assert_eq!(draw.edges.len(), 4);
+    }
+
+    #[test]
+    fn depth_layers_assigns_distinct_band_colors() {
+        let mut scene = RawScene::new("depth");
+        scene.vertices = vec![
+            // Back triangle at z=0
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            // Front triangle at z=10
+            Vec3::new(-1.0, 0.0, 10.0),
+            Vec3::new(1.0, 0.0, 10.0),
+            Vec3::new(0.0, 1.0, 10.0),
+        ];
+        scene.faces.push(Face {
+            verts: vec![0, 1, 2],
+            uvs: Vec::new(),
+            material: None,
+            component: None,
+        });
+        scene.faces.push(Face {
+            verts: vec![3, 4, 5],
+            uvs: Vec::new(),
+            material: None,
+            component: None,
+        });
+        let mut cam = OrbitCamera3D::default();
+        cam.fit_bbox(scene.bbox().unwrap());
+        let opts = RenderOptions {
+            heatmap: HeatmapMode::DepthLayers,
+            ..RenderOptions::default()
+        };
+        let draw = build_draw_list(&scene, &cam, Rect2::new(0.0, 0.0, 640.0, 480.0), &opts);
+        assert_eq!(draw.tris.len(), 2);
+        assert_ne!(draw.tris[0].color, draw.tris[1].color);
     }
 }

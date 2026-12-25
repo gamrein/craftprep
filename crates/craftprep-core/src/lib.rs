@@ -131,6 +131,7 @@ impl PrepPreset {
             Self::AiCleanup => PrepConfig {
                 recover_quads_deg: 0.0,
                 make_planar_iters: 0,
+                target_max_faces: Some(6000),
                 remove_ground_skirt: true,
                 strip_data_maps: true,
                 max_texture_px: 1536,
@@ -172,10 +173,25 @@ pub struct PrepConfig {
     pub recover_quads_deg: f64,
     /// Number of iterative plane-projection passes to flatten non-planar quads.
     pub make_planar_iters: usize,
+    /// Optional QEM edge-collapse decimation ratio (`1.0` disables; e.g. `0.5` targets half the faces).
+    #[serde(default = "default_decimate_ratio")]
+    pub decimate_ratio: f64,
+    /// Optional hard face-count ceiling for QEM decimation (e.g. `Some(6000)` for high-poly AI scans).
+    #[serde(default)]
+    pub target_max_faces: Option<usize>,
     /// Remove flat, low-height ground-skirt geometry (helpful for PopCraft Multi-Style).
     pub remove_ground_skirt: bool,
     /// Ignore/strip non-albedo data maps (normal, roughness, metallic, AO, bump, etc.).
     pub strip_data_maps: bool,
+    /// Shelf-pack eligible non-tiled `[0, 1]` albedo textures into a single RGBA8 PNG atlas.
+    #[serde(default)]
+    pub pack_atlas: bool,
+    /// Maximum width/height (px) of the generated texture atlas.
+    #[serde(default = "default_atlas_max_px")]
+    pub atlas_max_px: u32,
+    /// Gutter padding (px) inserted between packed atlas tiles to prevent bilinear bleed.
+    #[serde(default = "default_atlas_padding_px")]
+    pub atlas_padding_px: u32,
     /// Warn on edges shorter than this threshold (in mm when scaled).
     pub min_edge_mm: f64,
     /// Hard cap on texture width/height in pixels (`0` disables).
@@ -188,6 +204,18 @@ pub struct PrepConfig {
     pub cardstock_saturation: f32,
     /// Contrast multiplier centered around 0.5 (`1.0` = unchanged).
     pub cardstock_contrast: f32,
+}
+
+const fn default_decimate_ratio() -> f64 {
+    1.0
+}
+
+const fn default_atlas_max_px() -> u32 {
+    2048
+}
+
+const fn default_atlas_padding_px() -> u32 {
+    4
 }
 
 impl Default for PrepConfig {
@@ -206,8 +234,13 @@ impl Default for PrepConfig {
             fix_normals: true,
             recover_quads_deg: 12.0,
             make_planar_iters: 4,
+            decimate_ratio: 1.0,
+            target_max_faces: None,
             remove_ground_skirt: false,
             strip_data_maps: true,
+            pack_atlas: false,
+            atlas_max_px: 2048,
+            atlas_padding_px: 4,
             min_edge_mm: 2.5,
             max_texture_px: 2048,
             target_dpi: 300.0,

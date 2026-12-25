@@ -4,6 +4,7 @@
 //! and PopCraft-ready `.glb` (Y-up, Front `+Z`, embedded RGBA8 PNG albedo).
 //! Supports `.blend`/`.fbx`/`.dae`/`.abc`/`.usd*` transparently when Blender is installed.
 
+mod preflight;
 mod watch;
 
 use std::env;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use preflight::run_preflight;
 use craftprep_core::{
     DiagnosticsReport, IssueSeverity, OptimizationReport, PrepConfig, PrepPreset, TargetApp,
 };
@@ -136,14 +138,32 @@ enum Command {
         quad_angle: Option<f64>,
         #[arg(long)]
         planar_iters: Option<usize>,
+        /// Optional QEM edge-collapse decimation ratio (0.02..1.0; 1.0 disables)
+        #[arg(long)]
+        decimate_ratio: Option<f64>,
+        /// Optional hard face ceiling for QEM decimation (e.g. 6000 for high-poly AI scans)
+        #[arg(long)]
+        max_faces: Option<usize>,
         #[arg(long)]
         remove_skirt: Option<bool>,
+        /// Pack eligible non-tiled [0,1] albedo textures into a single PNG atlas
+        #[arg(long)]
+        pack_atlas: bool,
+        /// Maximum width/height (px) of generated texture atlas
+        #[arg(long)]
+        atlas_max_px: Option<u32>,
         #[arg(long)]
         max_tex: Option<u32>,
         #[arg(long)]
         vivid: bool,
         #[arg(long)]
         no_tonemap: bool,
+        /// Run a live pre-flight probe with foldcraft-cli or popcraft-cli if available
+        #[arg(long)]
+        preflight: bool,
+        /// Optional explicit path to foldcraft-cli or popcraft-cli for --preflight
+        #[arg(long)]
+        preflight_bin: Option<PathBuf>,
         #[arg(long)]
         report: Option<PathBuf>,
         #[arg(long)]
@@ -238,10 +258,16 @@ fn main() -> Result<()> {
             yaw_quarters,
             quad_angle,
             planar_iters,
+            decimate_ratio,
+            max_faces,
             remove_skirt,
+            pack_atlas,
+            atlas_max_px,
             max_tex,
             vivid,
             no_tonemap,
+            preflight,
+            preflight_bin,
             report,
             json,
         } => {
@@ -268,8 +294,20 @@ fn main() -> Result<()> {
             if let Some(iters) = planar_iters {
                 cfg.make_planar_iters = iters;
             }
+            if let Some(dr) = decimate_ratio {
+                cfg.decimate_ratio = dr;
+            }
+            if max_faces.is_some() {
+                cfg.target_max_faces = max_faces;
+            }
             if let Some(rs) = remove_skirt {
                 cfg.remove_ground_skirt = rs;
+            }
+            if pack_atlas {
+                cfg.pack_atlas = true;
+            }
+            if let Some(apx) = atlas_max_px {
+                cfg.atlas_max_px = apx;
             }
             if let Some(mt) = max_tex {
                 cfg.max_texture_px = mt;
@@ -303,6 +341,21 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&opt_report)?);
             } else {
                 print_optimization_report(&input, &output, &opt_report);
+            }
+
+            if preflight {
+                let pf = run_preflight(cfg.target, &output, preflight_bin.as_deref());
+                let tag = if !pf.available {
+                    "SKIP"
+                } else if pf.ok {
+                    "OK"
+                } else {
+                    "FAIL"
+                };
+                println!("Pre-flight [{tag}] ({}): {}", pf.tool, pf.summary);
+                if pf.available && !pf.ok {
+                    bail!("pre-flight check via {} failed", pf.tool);
+                }
             }
         }
         Command::Convert { input, output } => {
@@ -466,10 +519,13 @@ fn run_doctor(explicit_blender: Option<&Path>) {
             println!("Blender bridge:  [MISSING] optional — install Blender or set CRAFTPREP_BLENDER");
         }
     }
-    for tool in ["foldcraft-cli", "popcraft-cli"] {
-        match find_on_path(tool) {
-            Some(path) => println!("{tool:<16} [OK] {}", path.display()),
-            None => println!("{tool:<16} [OPTIONAL] not found on PATH"),
+    for (label, candidates) in [
+        ("foldcraft-cli", &["foldcraft", "foldcraft-cli"][..]),
+        ("popcraft-cli", &["popcraft-cli", "popcraft"][..]),
+    ] {
+        match candidates.iter().find_map(|c| find_on_path(c)) {
+            Some(path) => println!("{label:<16} [OK] {}", path.display()),
+            None => println!("{label:<16} [OPTIONAL] not found on PATH"),
         }
     }
 }

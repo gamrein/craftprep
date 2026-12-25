@@ -39,17 +39,21 @@ cargo run --release -p craftprep-cli -- doctor
 # Inspect a model and get a paper-readiness score
 cargo run --release -p craftprep-cli -- inspect model.zip --target foldcraft --height-mm 120
 
-# Optimize an architectural model for FoldCraft (preserves named components & recovers planar quads)
+# Optimize an architectural model for FoldCraft (preserves named components, recovers planar quads, optional atlas + preflight)
 cargo run --release -p craftprep-cli -- optimize bahnhof_luzern.zip \
   --preset foldcraft-arch \
   --height-mm 140 \
   --vivid \
+  --pack-atlas \
+  --preflight \
   -o out/bahnhof_luzern/bahnhof_luzern.obj
 
-# Optimize a 3D model for PopCraft (Y-up, Front +Z, embedded PNG albedo, optional ground-skirt removal)
+# Optimize a high-poly / AI model for PopCraft (QEM decimation, Y-up, Front +Z, embedded PNG albedo)
 cargo run --release -p craftprep-cli -- optimize crab.zip \
   --preset popcraft-multistyle \
   --height-mm 100 \
+  --decimate-ratio 0.6 \
+  --preflight \
   -o out/crab_popcraft.glb
 
 # Cleanly convert JPEG/WebP assets to FoldCraft/PopCraft-ready PNG bundles
@@ -58,6 +62,13 @@ cargo run --release -p craftprep-cli -- convert input.glb -o output.obj
 # Batch-process a folder of models with JSON reports
 cargo run --release -p craftprep-cli -- batch ./inbox -o ./out --preset ai-cleanup --report-dir ./reports
 ```
+
+## Phase 4 Features
+
+- **Seam-preserving QEM Decimation (`--decimate-ratio`, `--max-faces`)**: Garland–Heckbert edge collapse protecting UV seams, open boundaries, material boundaries, and component boundaries, guarded by the topological Link Condition and a normal-flip foldover check.
+- **UV-safe Texture Atlas Packing (`--pack-atlas`, `--atlas-max-px`)**: shelf-packs eligible non-tiled `[0, 1]` albedo textures into a single RGBA8 PNG atlas with edge-extruded gutter padding; repeating/tiled textures are skipped automatically.
+- **Live Pre-Flight Probe (`--preflight`, `--preflight-bin`)**: dry-runs the exported `.obj`/`.glb` directly through `foldcraft` or `popcraft-cli` when installed.
+- **PopCraft Depth-Layers Overlay (`Pop-Up-Ebenen (Z)`)**: colors faces into 4 discrete Z-depth bands inside `craftprep-app` to preview `DepthSlices` / `CrossSlices` splits before opening PopCraft.
 
 ## Watch-Folder for AI-3D Generators (Phase 2)
 
