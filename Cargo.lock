@@ -212,6 +212,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craftprep-viewport"
+version = "0.1.0"
+dependencies = [
+ "craftprep-core",
+ "craftprep-math",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

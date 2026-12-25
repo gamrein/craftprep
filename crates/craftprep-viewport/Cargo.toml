@@ -1,0 +1,13 @@
+[package]
+name = "craftprep-viewport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+craftprep-math.workspace = true
+craftprep-core.workspace = true
+
+[lints]
+workspace = true

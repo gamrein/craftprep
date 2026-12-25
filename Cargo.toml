@@ -5,6 +5,7 @@ members = [
     "crates/craftprep-core",
     "crates/craftprep-ops",
     "crates/craftprep-io",
+    "crates/craftprep-viewport",
     "crates/craftprep-cli",
 ]
 

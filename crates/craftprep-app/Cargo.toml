@@ -1,0 +1,42 @@
+[package]
+name = "craftprep-app"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["CraftPrep Contributors"]
+description = "Native cross-platform desktop GUI (egui + wgpu) for CraftPrep"
+
+# Standalone package so the core workspace stays lean and fast while
+# `craftprep-app` pulls native GUI crates (eframe/wgpu + rfd) from crates.io.
+# Run on Windows, macOS, or Linux with:
+#   cargo run --manifest-path crates/craftprep-app/Cargo.toml --release
+[workspace]
+
+[dependencies]
+craftprep-math = { path = "../craftprep-math" }
+craftprep-core = { path = "../craftprep-core" }
+craftprep-ops = { path = "../craftprep-ops" }
+craftprep-io = { path = "../craftprep-io" }
+craftprep-viewport = { path = "../craftprep-viewport" }
+eframe = "0.37"
+rfd = "0.17"
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+module_name_repetitions = "allow"
+doc_markdown = "allow"
+too_many_lines = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

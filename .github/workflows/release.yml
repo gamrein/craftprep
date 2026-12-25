@@ -1,0 +1,59 @@
+name: Cross-Platform Release Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  test-core:
+    name: Core Workspace Tests & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: python3 -m py_compile tools/blender/bridge_export.py tools/blender/craftprep_addon/__init__.py
+
+  build-desktop:
+    name: Build Desktop App (${{ matrix.target_name }})
+    needs: test-core
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            bin: craftprep-app
+            cli_bin: craftprep
+          - os: windows-latest
+            target_name: windows-x86_64
+            bin: craftprep-app.exe
+            cli_bin: craftprep.exe
+          - os: macos-latest
+            target_name: macos-arm64
+            bin: craftprep-app
+            cli_bin: craftprep
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgtk-3-dev
+      - name: Build CLI release
+        run: cargo build --release -p craftprep-cli
+      - name: Build Desktop GUI release
+        run: cargo build --release --manifest-path crates/craftprep-app/Cargo.toml
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: craftprep-${{ matrix.target_name }}
+          path: |
+            target/release/${{ matrix.cli_bin }}
+            crates/craftprep-app/target/release/${{ matrix.bin }}

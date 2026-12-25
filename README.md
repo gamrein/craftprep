@@ -12,10 +12,25 @@ Built in pure Rust (Edition 2024, `unsafe_code = "forbid"`) using established pu
 | `crates/craftprep-core` | Pure-data `RawScene` (preserving real quads, N-gons, named components, PBR texture roles), presets, diagnostics & optimization reports |
 | `crates/craftprep-ops` | Paper-readiness diagnostics (`0..=100` score), Z-up detection, scaling/grounding, component-isolated vertex welding, normal harmonization, ground-skirt filtering, UV-safe quad recovery, iterative quad planarization, Lanczos3 texture resizing & matte cardstock tone-mapping |
 | `crates/craftprep-io` | Universal loader (`.obj`+`.mtl`, `.glb`/`.gltf`, `.stl` ASCII/Binary, `.zip` in-memory; PNG/JPEG/WebP/BMP/TGA/TIFF textures), optional headless Blender bridge (`.blend`/`.fbx`/`.dae`/`.abc`/`.usd*`), and exporters tailored to FoldCraft (`.obj`+`.mtl`+`textures/*.png` with real quads & `o` components) and PopCraft (`.glb` Y-up with embedded PNG albedo) |
+| `crates/craftprep-viewport` | GUI-agnostic Y-up 3D orbit camera, comparison modes (`SideBySide`, `SplitSlider`, `Original`, `Optimized`), diagnostic heatmaps (`Components`, `QuadTwist`, `NonManifold`, `GroundSkirt`), and quad-outline wireframe emission |
 | `crates/craftprep-cli` | Headless CLI: `inspect`, `optimize`, `convert`, `batch`, `watch`, `doctor` |
+| `crates/craftprep-app` | Standalone native cross-platform desktop GUI (`eframe` 0.37 / `egui` + `wgpu`, `rfd`) with Drag & Drop, live recipe stack, diff 3D viewport, heatmaps, component toggles, and FoldCraft/PopCraft exports |
 | `tools/blender/` | Installable **CraftPrep Blender Add-on** (`craftprep_addon/`) evolved from `foldcraft_prep.py` and headless script (`bridge_export.py`) |
 
 ## Quick Start
+
+### Desktop GUI (`craftprep-app`, Windows / macOS / Linux)
+
+```bash
+cargo run --manifest-path crates/craftprep-app/Cargo.toml --release
+# Or open a 3D model directly:
+cargo run --manifest-path crates/craftprep-app/Cargo.toml --release -- model.zip
+```
+
+> **Linux build dependencies (Ubuntu/Debian):**
+> `sudo apt-get install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgtk-3-dev`
+
+### Headless CLI
 
 ```bash
 # Check available external integrations (optional Blender bridge, foldcraft-cli, popcraft-cli)
