@@ -19,13 +19,14 @@ Features:
 bl_info = {
     "name": "CraftPrep (FoldCraft & PopCraft Bridge)",
     "author": "CraftPrep Contributors",
-    "version": (0, 2, 0),
+    "version": (0, 2, 1),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > CraftPrep",
     "description": "Prepares and optimizes 3D meshes & textures for FoldCraft and PopCraft",
     "category": "Import-Export",
 }
 
+import array
 import math
 import os
 import shutil
@@ -50,10 +51,19 @@ def _select_only(objs: list) -> None:
         bpy.context.view_layer.objects.active = objs[0]
 
 
-def _has_image_texture(mat) -> bool:
+def _has_direct_albedo_image(mat) -> bool:
+    """Returns True only if Principled BSDF Base Color is directly driven by an image texture."""
     if not mat or not mat.use_nodes or not mat.node_tree:
         return False
-    return any(n.type == "TEX_IMAGE" and n.image is not None for n in mat.node_tree.nodes)
+    nt = mat.node_tree
+    bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf is None:
+        return False
+    inp = bsdf.inputs.get("Base Color")
+    if inp is None or not inp.is_linked:
+        return False
+    from_node = inp.links[0].from_node
+    return from_node.type == "TEX_IMAGE" and from_node.image is not None
 
 
 def _ensure_uv(obj) -> None:
@@ -63,88 +73,226 @@ def _ensure_uv(obj) -> None:
         bpy.ops.mesh.select_all(action="SELECT")
         bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.02)
         bpy.ops.object.mode_set(mode="OBJECT")
+    uv_layers = obj.data.uv_layers
+    if uv_layers.active is None and len(uv_layers) > 0:
+        uv_layers.active_index = 0
+    if uv_layers.active is not None:
+        uv_layers.active.active_render = True
 
 
-def _bake_albedo_and_ao(obj, tex_dir: str, size: int, blend_ao: bool) -> None:
-    scene = bpy.context.scene
-    engines = [e.identifier for e in scene.render.bl_rna.properties["engine"].enum_items]
-    if "CYCLES" not in engines:
+def _enable_cycles(scene) -> tuple[bool, str]:
+    """Switches scene render engine to Cycles directly instead of trusting bl_rna enum introspection."""
+    try:
+        scene.render.engine = "CYCLES"
+    except TypeError as exc:
+        # Try enabling bundled Cycles add-on once if disabled.
+        try:
+            bpy.ops.preferences.addon_enable(module="cycles")
+            scene.render.engine = "CYCLES"
+        except Exception:
+            return False, f"Cycles render engine is unavailable: {exc}"
+    if scene.render.engine != "CYCLES":
+        return False, f"Could not switch render engine to CYCLES (stuck on {scene.render.engine})."
+    return True, ""
+
+
+def _zero_metallic_on_copy(mat) -> None:
+    """Temporarily sets Metallic to 0 on a cloned material so Cycles DIFFUSE COLOR does not bake black."""
+    if not mat or not mat.use_nodes or not mat.node_tree:
         return
-
-    needs_bake = any(slot.material and not _has_image_texture(slot.material) for slot in obj.material_slots)
-    if not needs_bake and not blend_ao:
-        return
-
-    os.makedirs(tex_dir, exist_ok=True)
-    _ensure_uv(obj)
-    prev_engine = scene.render.engine
-    scene.render.engine = "CYCLES"
-    scene.cycles.device = "CPU"
-    scene.cycles.samples = 16
-    scene.cycles.use_denoising = False
-
-    safe = "".join(c if c.isalnum() or c in "_-" else "_" for c in obj.name)
-    out_png = os.path.join(tex_dir, f"{safe}_baked.png")
-    img = bpy.data.images.new(name=f"{safe}_baked", width=size, height=size, alpha=True)
-
-    temp_nodes = []
-    for slot in obj.material_slots:
-        mat = slot.material
-        if not mat:
-            continue
-        mat.use_nodes = True
-        nt = mat.node_tree
-        node = nt.nodes.new("ShaderNodeTexImage")
-        node.image = img
-        for n in nt.nodes:
-            n.select = False
-        node.select = True
-        nt.nodes.active = node
-        temp_nodes.append((nt, node))
-
-    _select_only([obj])
-    scene.render.bake.margin = 4
-    scene.render.bake.use_pass_direct = False
-    scene.render.bake.use_pass_indirect = False
-    scene.render.bake.use_pass_color = True
-    bpy.ops.object.bake(type="DIFFUSE")
-
-    if blend_ao:
-        ao_img = bpy.data.images.new(name=f"{safe}_ao", width=size, height=size, alpha=False)
-        for _, node in temp_nodes:
-            node.image = ao_img
-        bpy.ops.object.bake(type="AO")
-        alb_px = list(img.pixels)
-        ao_px = list(ao_img.pixels)
-        for k in range(0, len(alb_px), 4):
-            factor = 0.65 + 0.35 * ao_px[k]
-            alb_px[k] = min(1.0, alb_px[k] * factor)
-            alb_px[k + 1] = min(1.0, alb_px[k + 1] * factor)
-            alb_px[k + 2] = min(1.0, alb_px[k + 2] * factor)
-        img.pixels[:] = alb_px
-        bpy.data.images.remove(ao_img)
-
-    img.filepath_raw = out_png
-    img.file_format = "PNG"
-    img.save()
-
-    for nt, node in temp_nodes:
-        nt.nodes.remove(node)
-
-    mat = bpy.data.materials.new(name=f"{safe}_mat")
-    mat.use_nodes = True
     nt = mat.node_tree
-    bsdf = nt.nodes.get("Principled BSDF") or nt.nodes.new("Principled BSDF")
-    tex = nt.nodes.new("ShaderNodeTexImage")
-    tex.image = img
-    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
-    obj.data.materials.clear()
-    obj.data.materials.append(mat)
+    for node in nt.nodes:
+        if node.type == "BSDF_PRINCIPLED":
+            metal_inp = node.inputs.get("Metallic")
+            if metal_inp is not None:
+                for link in list(metal_inp.links):
+                    nt.links.remove(link)
+                metal_inp.default_value = 0.0
 
-    scene.render.engine = prev_engine
+
+def _bake_albedo_and_ao(
+    obj,
+    tex_dir: str,
+    size: int,
+    bake_procedural: bool,
+    blend_ao: bool,
+    cleanup_mats: list,
+    cleanup_imgs: list,
+) -> tuple[bool, str]:
+    """Bakes Diffuse Color (+ optional subtle AO) on a temporary copy with cloned materials."""
+    scene = bpy.context.scene
+
+    valid_slots = [slot for slot in obj.material_slots if slot.material is not None]
+    if not valid_slots:
+        if blend_ao:
+            # Create a neutral white temporary material so AO can still bake cleanly.
+            neutral = bpy.data.materials.new(name=f"__cp_neutral_{obj.name}")
+            neutral.use_nodes = True
+            obj.data.materials.append(neutral)
+            cleanup_mats.append(neutral)
+            valid_slots = [obj.material_slots[0]]
+        else:
+            return False, f"{obj.name}: no material assigned (skipped bake)."
+
+    needs_bake = any(not _has_direct_albedo_image(slot.material) for slot in valid_slots)
+    if not (bake_procedural and needs_bake) and not blend_ao:
+        return False, f"{obj.name}: already has direct Base Color image texture (no bake needed)."
+
+    prev_engine = scene.render.engine
+    ok, err = _enable_cycles(scene)
+    if not ok:
+        return False, err
+
+    prev_device = scene.cycles.device
+    prev_samples = scene.cycles.samples
+    prev_denoising = scene.cycles.use_denoising
+    prev_bake_target = scene.render.bake.target
+    prev_sel_to_active = scene.render.bake.use_selected_to_active
+    prev_clear = scene.render.bake.use_clear
+    prev_margin = scene.render.bake.margin
+    prev_pass_direct = scene.render.bake.use_pass_direct
+    prev_pass_indirect = scene.render.bake.use_pass_indirect
+    prev_pass_color = scene.render.bake.use_pass_color
+
+    cloned_mats: dict = {}
+    img = None
+    ao_img = None
+    try:
+        os.makedirs(tex_dir, exist_ok=True)
+        _ensure_uv(obj)
+
+        scene.cycles.device = "CPU"
+        scene.cycles.samples = 16
+        scene.cycles.use_denoising = False
+
+        safe = "".join(c if c.isalnum() or c in "_-" else "_" for c in obj.name)
+        out_png = os.path.abspath(os.path.join(tex_dir, f"{safe}_baked.png"))
+        img = bpy.data.images.new(
+            name=f"__cp_{safe}_baked",
+            width=size,
+            height=size,
+            alpha=True,
+            float_buffer=False,
+        )
+        img.colorspace_settings.name = "sRGB"
+
+        # Clone materials so the user's original scene materials are NEVER mutated.
+        temp_nodes = []
+        for slot in obj.material_slots:
+            orig_mat = slot.material
+            if orig_mat is None:
+                continue
+            if orig_mat.name in cloned_mats:
+                slot.material = cloned_mats[orig_mat.name]
+                continue
+            mat_copy = orig_mat.copy()
+            mat_copy.use_nodes = True
+            cloned_mats[orig_mat.name] = mat_copy
+            cleanup_mats.append(mat_copy)
+            slot.material = mat_copy
+
+            _zero_metallic_on_copy(mat_copy)
+            nt = mat_copy.node_tree
+            node = nt.nodes.new("ShaderNodeTexImage")
+            node.image = img
+            for n in nt.nodes:
+                n.select = False
+            node.select = True
+            nt.nodes.active = node
+            temp_nodes.append((nt, node))
+
+        _select_only([obj])
+        scene.render.bake.target = "IMAGE_TEXTURES"
+        scene.render.bake.use_selected_to_active = False
+        scene.render.bake.use_clear = True
+        scene.render.bake.margin = 4
+        if hasattr(scene.render.bake, "margin_type"):
+            scene.render.bake.margin_type = "EXTEND"
+        scene.render.bake.use_pass_direct = False
+        scene.render.bake.use_pass_indirect = False
+        scene.render.bake.use_pass_color = True
+
+        bpy.ops.object.bake(
+            type="DIFFUSE",
+            pass_filter={"COLOR"},
+            use_clear=True,
+            margin=4,
+        )
+
+        if blend_ao:
+            ao_img = bpy.data.images.new(
+                name=f"__cp_{safe}_ao",
+                width=size,
+                height=size,
+                alpha=False,
+                float_buffer=False,
+            )
+            ao_img.colorspace_settings.name = "Non-Color"
+            for nt, node in temp_nodes:
+                node.image = ao_img
+                for n in nt.nodes:
+                    n.select = False
+                node.select = True
+                nt.nodes.active = node
+            bpy.ops.object.bake(type="AO", use_clear=True, margin=4)
+
+            pixel_count = size * size * 4
+            alb_px = array.array("f", [0.0]) * pixel_count
+            ao_px = array.array("f", [0.0]) * pixel_count
+            img.pixels.foreach_get(alb_px)
+            ao_img.pixels.foreach_get(ao_px)
+            for k in range(0, pixel_count, 4):
+                factor = 0.65 + 0.35 * ao_px[k]
+                alb_px[k] = min(1.0, alb_px[k] * factor)
+                alb_px[k + 1] = min(1.0, alb_px[k + 1] * factor)
+                alb_px[k + 2] = min(1.0, alb_px[k + 2] * factor)
+            img.pixels.foreach_set(alb_px)
+            bpy.data.images.remove(ao_img)
+            ao_img = None
+
+        img.filepath_raw = out_png
+        img.filepath = out_png
+        img.file_format = "PNG"
+        img.save()
+        cleanup_imgs.append(img)
+
+        # Build a fresh file-backed image material for clean OBJ/MTL + GLB export.
+        baked_mat = bpy.data.materials.new(name=f"{safe}_mat")
+        baked_mat.use_nodes = True
+        cleanup_mats.append(baked_mat)
+        nt = baked_mat.node_tree
+        bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf is None:
+            bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = img
+        nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        obj.data.materials.clear()
+        obj.data.materials.append(baked_mat)
+
+        return True, out_png
+    except Exception as exc:
+        if ao_img is not None:
+            bpy.data.images.remove(ao_img)
+        if img is not None and img not in cleanup_imgs:
+            bpy.data.images.remove(img)
+        return False, f"Bake failed on '{obj.name}': {exc}"
+    finally:
+        scene.render.engine = prev_engine
+        if prev_engine == "CYCLES" or scene.render.engine == "CYCLES":
+            scene.cycles.device = prev_device
+            scene.cycles.samples = prev_samples
+            scene.cycles.use_denoising = prev_denoising
+        scene.render.bake.target = prev_bake_target
+        scene.render.bake.use_selected_to_active = prev_sel_to_active
+        scene.render.bake.use_clear = prev_clear
+        scene.render.bake.margin = prev_margin
+        scene.render.bake.use_pass_direct = prev_pass_direct
+        scene.render.bake.use_pass_indirect = prev_pass_indirect
+        scene.render.bake.use_pass_color = prev_pass_color
 
 
-def _prepare_copy(src_obj, props, tex_dir: str):
+def _prepare_copy(src_obj, props, tex_dir: str, cleanup_mats: list, cleanup_imgs: list):
     orig_name = src_obj.name
     dup = src_obj.copy()
     dup.data = src_obj.data.copy()
@@ -190,10 +338,19 @@ def _prepare_copy(src_obj, props, tex_dir: str):
         bpy.ops.mesh.face_make_planar(factor=1.0, repeat=int(props.planar_iterations))
     bpy.ops.object.mode_set(mode="OBJECT")
 
+    bake_result = (False, "")
     if props.bake_procedural or props.bake_ao:
-        _bake_albedo_and_ao(dup, tex_dir, int(props.bake_size), bool(props.bake_ao))
+        bake_result = _bake_albedo_and_ao(
+            dup,
+            tex_dir,
+            int(props.bake_size),
+            bool(props.bake_procedural),
+            bool(props.bake_ao),
+            cleanup_mats,
+            cleanup_imgs,
+        )
 
-    return dup, orig_name
+    return dup, orig_name, bake_result
 
 
 def _resolve_output_dir(props) -> str:
@@ -237,10 +394,21 @@ def _export_targets(context, mode: str, operator: Operator) -> set[str]:
     base_name = os.path.splitext(os.path.basename(bpy.data.filepath))[0] if bpy.data.filepath else "craft_model"
 
     copies = []
+    cleanup_mats = []
+    cleanup_imgs = []
+    baked_count = 0
+    bake_warnings = []
     try:
         for src in targets:
-            dup, orig_name = _prepare_copy(src, props, tex_dir)
+            dup, orig_name, (did_bake, bake_msg) = _prepare_copy(
+                src, props, tex_dir, cleanup_mats, cleanup_imgs
+            )
             copies.append((src, dup, orig_name))
+            if props.bake_procedural or props.bake_ao:
+                if did_bake:
+                    baked_count += 1
+                elif bake_msg:
+                    bake_warnings.append(bake_msg)
         dup_objs = [dup for _, dup, _ in copies]
         _select_only(dup_objs)
 
@@ -301,7 +469,11 @@ def _export_targets(context, mode: str, operator: Operator) -> set[str]:
             else:
                 operator.report({"WARNING"}, f"CraftPrep CLI warning: {msg[:180]}")
 
-        operator.report({"INFO"}, f"CraftPrep exported ({mode}): {final_path}")
+        if bake_warnings:
+            operator.report({"WARNING"}, f"Bake-Hinweis: {bake_warnings[0][:180]}")
+
+        suffix = f" | Baked: {baked_count}" if (props.bake_procedural or props.bake_ao) else ""
+        operator.report({"INFO"}, f"CraftPrep exported ({mode}): {final_path}{suffix}")
         return {"FINISHED"}
     finally:
         for src, dup, orig_name in copies:
@@ -310,6 +482,12 @@ def _export_targets(context, mode: str, operator: Operator) -> set[str]:
             if mesh_data and mesh_data.users == 0:
                 bpy.data.meshes.remove(mesh_data)
             src.name = orig_name
+        for mat in cleanup_mats:
+            if mat and mat.users == 0:
+                bpy.data.materials.remove(mat)
+        for img in cleanup_imgs:
+            if img and img.users == 0:
+                bpy.data.images.remove(img)
         _select_only(targets)
 
 
@@ -456,6 +634,7 @@ class CRAFTPREP_PT_panel(Panel):
         tex.prop(props, "bake_ao")
         if props.bake_procedural or props.bake_ao:
             tex.prop(props, "bake_size")
+            tex.label(text="Hinweis: nutzt temporäre Material-Kopien", icon="INFO")
 
         cli = layout.box()
         cli.label(text="CraftPrep CLI Nachbearbeitung")
